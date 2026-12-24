@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#050810">
+<title>Core Guard</title>
+<style>
+  html, body {
+    margin: 0; height: 100%; background: #050810; overflow: hidden;
+    touch-action: none; -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent; overscroll-behavior: none;
+  }
+  canvas { display: block; position: fixed; inset: 0; width: 100%; height: 100%; }
+  .btn {
+    position: fixed; z-index: 2; top: calc(env(safe-area-inset-top, 0px) + 12px);
+    width: 44px; height: 44px; box-sizing: border-box; border-radius: 22px;
+    border: 1px solid rgba(255,255,255,.18); background: rgba(255,255,255,.06);
+    color: #fff; font: 20px/42px system-ui, sans-serif; text-align: center;
+    text-decoration: none; cursor: pointer; padding: 0;
+  }
+  #mute { right: 12px; }
+  #mute.off { opacity: .35; text-decoration: line-through; }
+  #home { left: 12px; display: none; }
+  #home svg { display: block; width: 20px; height: 20px; margin: 11px; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<a id="home" class="btn" href="../index.html" aria-label="All games"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linejoin="round" aria-hidden="true"><path d="M4 11 12 4l8 7v9h-6v-6h-4v6H4z"/></svg></a>
+<button id="mute" class="btn" aria-label="Toggle sound">&#9834;</button>
+<script src="../social.js"></script>
+<script>
+'use strict';
+const KEY = 'coreguard';
+
+/* ---------- setup ---------- */
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let W = 0, H = 0, dpr = 1, scale = 1, ox = 0, oy = 0;
+
+function resize() {
+  dpr = Math.min(window.devicePixelRatio || 1, 2);
+  W = window.innerWidth; H = window.innerHeight;
+  cv.width = Math.round(W * dpr); cv.height = Math.round(H * dpr);
+  scale = Math.min(W / 700, H / 760);
+  ox = W / 2; oy = H / 2 + Math.min(40, Math.max(0, (H - W) / 6));
+}
+window.addEventListener('resize', resize);
+resize();
+
+const rand = (a, b) => a + Math.random() * (b - a);
+const TAU = Math.PI * 2;
+const angDiff = (a, b) => { let d = (a - b) % TAU; if (d > Math.PI) d -= TAU; if (d < -Math.PI) d += TAU; return d; };
+
+const store = {
+  get(k, d) { try { const v = localStorage.getItem(k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
+  set(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); } catch (e) {} }
+};
+const HUB = new URLSearchParams(location.search).has('hub');   // opened from the launcher
+if (HUB) document.getElementById('home').style.display = 'block';
+const social = window.Social ? Social.game(KEY) : null;       // sharing and friend challenges (../social.js)
+const bestLine = () => social ? social.hud(best) : `BEST ${best}`;
+
+/* ---------- sound (Web Audio, no files) ---------- */
+let actx = null;
+let muted = store.get('arcade.muted', store.get(KEY + '.muted', false));   // one switch for every game
+const muteBtn = document.getElementById('mute');
+muteBtn.classList.toggle('off', muted);
+muteBtn.addEventListener('pointerdown', e => e.stopPropagation());
+muteBtn.addEventListener('click', e => {
+  e.stopPropagation(); muted = !muted; store.set('arcade.muted', muted);
+  muteBtn.classList.toggle('off', muted); muteBtn.blur();
+});
+
+function au() {
+  try {
+    if (!actx) actx = new (window.AudioContext || window.webkitAudioContext)();
+    if (actx.state === 'suspended') actx.resume();
+  } catch (e) {}
+}
+function tone(freq, dur, o = {}) {
+  if (!actx || muted) return;
+  const t0 = actx.currentTime + (o.delay || 0);
+  const osc = actx.createOscillator(), g = actx.createGain();
+  osc.type = o.type || 'sine';
+  osc.frequency.setValueAtTime(freq, t0);
+  if (o.to) osc.frequency.exponentialRampToValueAtTime(o.to, t0 + dur);
+  g.gain.setValueAtTime(0.0001, t0);
+  g.gain.exponentialRampToValueAtTime(o.vol || 0.15, t0 + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(g).connect(actx.destination);
+  osc.start(t0); osc.stop(t0 + dur + 0.03);
+}
+function noise(dur, vol, cutoff, o = {}) {
+  if (!actx || muted) return;
+  const t0 = actx.currentTime + (o.delay || 0);
+  const buf = actx.createBuffer(1, Math.max(1, Math.floor(actx.sampleRate * dur)), actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  const src = actx.createBufferSource(); src.buffer = buf;
+  const f = actx.createBiquadFilter(); f.type = o.type || 'lowpass';
+  f.frequency.setValueAtTime(cutoff, t0); f.frequency.exponentialRampToValueAtTime(o.to || 80, t0 + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(vol, t0); g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  src.connect(f).connect(g).connect(actx.destination);
+  src.start(t0);
+}
+const PENTA = [0, 2, 4, 7, 9];
+function sBlock(n) {
+  const step = n % 10;
+  const f = 330 * Math.pow(2, (PENTA[step % 5] + 12 * Math.floor(step / 5)) / 12);
+  tone(f, 0.12, { type: 'square', vol: 0.05 });
+  noise(0.06, 0.1, 4000);
+}
+function sReverse() { tone(1200, 0.035, { vol: 0.05 }); }
+function sAbsorb() { tone(660, 0.12, { type: 'triangle', vol: 0.16 }); tone(990, 0.2, { type: 'triangle', vol: 0.12, delay: 0.08 }); }
+function sHurt() { noise(0.35, 0.35, 1600); tone(140, 0.3, { type: 'sawtooth', vol: 0.1, to: 60 }); }
+function sDeath() { noise(0.9, 0.45, 2400); tone(200, 0.9, { type: 'sawtooth', vol: 0.12, to: 30 }); }
+function sStage() { tone(523, 0.12, { type: 'square', vol: 0.08 }); tone(784, 0.25, { type: 'square', vol: 0.08, delay: 0.11 }); }
+
+/* ---------- game constants ---------- */
+const SPAWN_R = 340, RS = 82, CORE_R = 24, SHIELD_W = 10;
+const STAGES = [
+  { s: 15,  t: 'GOLD',   sub: 'let gold orbs through to the core' },
+  { s: 40,  t: 'DARTS',  sub: 'fast shots, worth double' },
+  { s: 70,  t: 'SPIRAL', sub: 'shots start to curve' },
+  { s: 110, t: 'TWIN',   sub: 'your shield splits in two' },
+];
+const COL = { red: '#ff3b5c', dart: '#ff5cf0', gold: '#ffd23f' };
+
+/* ---------- game state ---------- */
+let state = 'menu';                 // menu | play | dead
+let paused = false, T = 0, deadAt = 0;
+let shield = { a: -Math.PI / 2, dir: 1 };
+let shots = [], plan = null, lastArr = 0, lastNeedT = 0, lastNeedAng = -Math.PI / 2;
+let lives = 3, twin = false, hurt = 0, absorbGlow = 0, reverses = 0;
+let shake = 0, flash = 0, particles = [], floaters = [], banner = null;
+let score = 0, best = store.get(KEY + '.best', 0), newBest = false;
+
+const diff = () => Math.min(1, score / 150);
+const omega = () => 2.7 + 1.1 * diff();
+const halfArc = () => (0.62 - 0.12 * diff()) * (twin ? 0.8 : 1);
+
+function planNext() {
+  const d = diff();
+  let arr = Math.max(lastArr + (1.05 - 0.6 * d) * rand(0.85, 1.2), T + 1.0);
+  const r = Math.random();
+  let type = 'red';
+  if (score >= 15 && r < 0.2) type = 'gold';
+  else if (score >= 40 && r < 0.45) type = 'dart';
+  const base = 150 + 100 * d;
+  const v = type === 'dart' ? base * 1.75 : type === 'gold' ? base * 0.85 : base;
+  const spin = score >= 70 && type !== 'gold' && Math.random() < 0.35 ? rand(0.5, 1.0) * (Math.random() < 0.5 ? -1 : 1) : 0;
+  const tt = (SPAWN_R - RS) / v;
+  if (arr - tt < T) arr = T + tt;
+  let ang;
+  if (type === 'gold') {
+    ang = twin ? lastNeedAng + Math.PI / 2 * (Math.random() < 0.5 ? 1 : -1) + rand(-0.3, 0.3)
+               : lastNeedAng + Math.PI + rand(-0.7, 0.7);
+  } else {
+    const reach = Math.min(Math.PI, omega() * (arr - lastNeedT) * 0.75 + halfArc() * 0.5);
+    ang = lastNeedAng + rand(-reach, reach);
+    lastNeedAng = ang; lastNeedT = arr;
+  }
+  lastArr = arr;
+  plan = { type, v, spin, spawnT: arr - tt, ang: ang - spin * tt, size: type === 'dart' ? 6 : type === 'gold' ? 10 : 9 };
+}
+
+function resetWorld() {
+  shield = { a: -Math.PI / 2, dir: 1 };
+  shots = []; plan = null; lastArr = T; lastNeedT = T; lastNeedAng = -Math.PI / 2;
+  lives = 3; twin = false; hurt = 0; absorbGlow = 0; reverses = 0;
+  particles = []; floaters = []; banner = null;
+  score = 0; newBest = false;
+}
+
+function startGame() {
+  resetWorld();
+  state = 'play';
+  planNext();
+}
+
+/* ---------- input ---------- */
+function press() {
+  au();
+  if (paused) { paused = false; return; }
+  if (state === 'menu') { startGame(); return; }
+  if (state === 'dead') { if (T - deadAt > 0.6) startGame(); return; }
+  shield.dir = -shield.dir; reverses++;
+  sReverse();
+}
+cv.addEventListener('pointerdown', e => { e.preventDefault(); press(); });
+window.addEventListener('pointerup', au);
+window.addEventListener('touchend', au);
+window.addEventListener('keydown', e => {
+  if (e.repeat) return;
+  if (['Space', 'Enter', 'ArrowUp', 'ArrowLeft', 'ArrowRight', 'KeyW'].includes(e.code)) { e.preventDefault(); press(); }
+});
+window.addEventListener('contextmenu', e => e.preventDefault());
+
+// Android app (Capacitor): Back pauses a run; from a paused run, the menu or game over it returns to the
+// launcher, or leaves the app when the game was not opened from it.
+const CapApp = window.Capacitor && window.Capacitor.Plugins && window.Capacitor.Plugins.App;
+if (CapApp) {
+  CapApp.addListener('backButton', () => {
+    if (social && Social.back()) return;                       // closes the share panel first
+    if (state === 'play' && !paused) paused = true;
+    else if (HUB) location.href = '../index.html';
+    else CapApp.exitApp();
+  });
+}
+function autoPause() { if (state === 'play') paused = true; }
+// Leaving mid-run (launcher, app switch, app closed) still counts the score reached so far.
+function keepBest() { if (score > store.get(KEY + '.best', 0)) store.set(KEY + '.best', score); }
+document.addEventListener('visibilitychange', () => { if (document.hidden) { autoPause(); keepBest(); } });
+window.addEventListener('pagehide', keepBest);
+window.addEventListener('blur', autoPause);
+
+/* ---------- effects ---------- */
+function burst(x, y, n, color, speed, life) {
+  for (let k = 0; k < n; k++) {
+    const ang = rand(0, TAU), sp = rand(speed * 0.3, speed);
+    particles.push({ x, y, vx: Math.cos(ang) * sp, vy: Math.sin(ang) * sp, life: rand(life * 0.5, life), max: life, color, size: rand(1.5, 3.5) });
+  }
+}
+
+/* ---------- gameplay ---------- */
+function inArc(ang, size) {
+  const tol = halfArc() + size / RS;
+  return Math.abs(angDiff(ang, shield.a)) <= tol || (twin && Math.abs(angDiff(ang, shield.a + Math.PI)) <= tol);
+}
+
+function addScore(n, x, y, color) {
+  const before = score;
+  score += n;
+  floaters.push({ x, y, text: '+' + n, life: 0.8, color });
+  for (const st of STAGES) {
+    if (before < st.s && score >= st.s) { banner = { t: st.t, sub: st.sub, life: 2.6 }; sStage(); }
+  }
+  twin = score >= 110;
+}
+
+function loseLife(x, y, msg) {
+  lives--;
+  hurt = 1; shake = 10; flash = 0.45;
+  burst(x, y, 20, '#ff3b5c', 200, 0.6);
+  floaters.push({ x, y: y - 14, text: msg, life: 1.0, color: '#ff3b5c' });
+  try { if (navigator.vibrate) navigator.vibrate(40); } catch (e) {}
+  if (lives <= 0) die(); else sHurt();
+}
+
+function die() {
+  state = 'dead'; deadAt = T;
+  shake = 16; flash = 0.6;
+  burst(0, 0, 60, '#ffffff', 360, 1.0);
+  burst(0, 0, 40, '#53f3c3', 260, 0.9);
+  shots = [];
+  sDeath();
+  try { if (navigator.vibrate) navigator.vibrate(80); } catch (e) {}
+  if (score > best) { best = score; newBest = true; store.set(KEY + '.best', best); }
+}
+
+function update(dt) {
+  T += dt;
+  const spin = state === 'play' ? omega() : state === 'menu' ? 1.2 : 0.3;
+  shield.a += shield.dir * spin * dt;
+
+  if (state === 'play') {
+    if (plan && T >= plan.spawnT) {
+      shots.push({ type: plan.type, v: plan.v, spin: plan.spin, ang: plan.ang, r: SPAWN_R, size: plan.size, passed: false, ph: rand(0, TAU) });
+      planNext();
+    }
+    for (const p of shots) {
+      p.r -= p.v * dt; p.ang += p.spin * dt;
+      const x = Math.cos(p.ang) * p.r, y = Math.sin(p.ang) * p.r;
+      if (!p.passed && p.r - p.size <= RS + SHIELD_W / 2) {
+        p.passed = true;
+        if (inArc(p.ang, p.size)) {
+          p.dead = true;
+          if (p.type === 'gold') loseLife(x, y, 'LET GOLD IN!');
+          else {
+            const n = p.type === 'dart' ? 2 : 1;
+            addScore(n, x, y, '#fff');
+            burst(x, y, 12, COL[p.type], 170, 0.45);
+            sBlock(score);
+          }
+          if (state !== 'play') break;
+          continue;
+        }
+      }
+      if (p.r <= CORE_R + p.size) {
+        p.dead = true;
+        if (p.type === 'gold') {
+          addScore(3, 0, -40, '#ffd23f'); absorbGlow = 1;
+          burst(0, 0, 18, '#ffd23f', 160, 0.6);
+          sAbsorb();
+        } else loseLife(x, y, 'BREACH');
+        if (state !== 'play') break;
+      }
+    }
+    shots = shots.filter(p => !p.dead);
+  }
+
+  for (const p of particles) { p.x += p.vx * dt; p.y += p.vy * dt; p.vx *= 0.95; p.vy *= 0.95; p.life -= dt; }
+  particles = particles.filter(p => p.life > 0);
+  for (const f of floaters) { f.y -= 36 * dt; f.life -= dt; }
+  floaters = floaters.filter(f => f.life > 0);
+  if (banner) { banner.life -= dt; if (banner.life <= 0) banner = null; }
+  hurt = Math.max(0, hurt - dt * 2.5);
+  absorbGlow = Math.max(0, absorbGlow - dt * 2);
+  shake = Math.max(0, shake - dt * 40);
+  flash = Math.max(0, flash - dt * 2);
+}
+
+/* ---------- render ---------- */
+const stars = Array.from({ length: 110 }, () => ({ a: rand(0, TAU), r: rand(60, 520), z: rand(0.2, 1) }));
+
+function text(str, x, y, size, color, weight = 800, alpha = 1) {
+  ctx.globalAlpha = alpha;
+  ctx.font = `${weight} ${size}px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif`;
+  ctx.fillStyle = color;
+  ctx.fillText(str, x, y);
+  ctx.globalAlpha = 1;
+}
+
+function coreColor() {
+  if (state === 'dead') return '#53f3c3';
+  return lives >= 3 ? '#53f3c3' : lives === 2 ? '#ffd23f' : '#ff3b5c';
+}
+
+function drawShieldArc(a) {
+  const ha = halfArc();
+  ctx.lineCap = 'round';
+  ctx.strokeStyle = 'rgba(83,243,195,.18)'; ctx.lineWidth = SHIELD_W + 14;
+  ctx.beginPath(); ctx.arc(0, 0, RS, a - ha, a + ha); ctx.stroke();
+  ctx.strokeStyle = '#bffff0'; ctx.lineWidth = SHIELD_W;
+  ctx.beginPath(); ctx.arc(0, 0, RS, a - ha, a + ha); ctx.stroke();
+  // arrow on the leading edge shows the spin direction
+  const e = a + shield.dir * (ha + 0.12);
+  const ex = Math.cos(e) * RS, ey = Math.sin(e) * RS;
+  const tx = -Math.sin(e) * shield.dir, ty = Math.cos(e) * shield.dir;
+  const nx = Math.cos(e), ny = Math.sin(e);
+  ctx.fillStyle = '#53f3c3';
+  ctx.beginPath();
+  ctx.moveTo(ex + tx * 9, ey + ty * 9);
+  ctx.lineTo(ex - tx * 3 + nx * 6, ey - ty * 3 + ny * 6);
+  ctx.lineTo(ex - tx * 3 - nx * 6, ey - ty * 3 - ny * 6);
+  ctx.closePath(); ctx.fill();
+}
+
+function drawShot(p) {
+  const x = Math.cos(p.ang) * p.r, y = Math.sin(p.ang) * p.r;
+  const alpha = Math.min(1, (SPAWN_R + 10 - p.r) / 40);
+  ctx.globalAlpha = alpha;
+  const ux = Math.cos(p.ang), uy = Math.sin(p.ang);       // points outward
+  if (p.type === 'gold') {
+    ctx.fillStyle = 'rgba(255,210,63,.2)'; ctx.beginPath(); ctx.arc(x, y, p.size + 9 + 2 * Math.sin(T * 8 + p.ph), 0, TAU); ctx.fill();
+    ctx.fillStyle = '#ffd23f'; ctx.beginPath(); ctx.arc(x, y, p.size, 0, TAU); ctx.fill();
+    ctx.fillStyle = '#fff6c9'; ctx.beginPath(); ctx.arc(x - 3, y - 3, p.size * 0.35, 0, TAU); ctx.fill();
+  } else {
+    const len = p.type === 'dart' ? 26 : 16, wid = p.type === 'dart' ? 3.5 : 7;
+    const col = COL[p.type];
+    ctx.strokeStyle = col; ctx.globalAlpha = alpha * 0.35; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(x, y); ctx.lineTo(x + ux * (len + 22), y + uy * (len + 22)); ctx.stroke();
+    ctx.globalAlpha = alpha;
+    ctx.fillStyle = col;
+    ctx.beginPath();
+    ctx.moveTo(x - ux * p.size, y - uy * p.size);
+    ctx.lineTo(x + ux * len - uy * wid, y + uy * len + ux * wid);
+    ctx.lineTo(x + ux * len + uy * wid, y + uy * len - ux * wid);
+    ctx.closePath(); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+}
+
+function drawCore() {
+  const col = coreColor();
+  const pulse = 1 + 0.06 * Math.sin(T * (lives === 1 ? 12 : 4)) + absorbGlow * 0.25;
+  const g = ctx.createRadialGradient(0, 0, 4, 0, 0, 70 * pulse);
+  g.addColorStop(0, col + '88'); g.addColorStop(1, col + '00');
+  ctx.fillStyle = g; ctx.beginPath(); ctx.arc(0, 0, 70 * pulse, 0, TAU); ctx.fill();
+  ctx.save(); ctx.rotate(T * 0.8);
+  ctx.fillStyle = '#0b1424'; ctx.strokeStyle = col; ctx.lineWidth = 3;
+  ctx.beginPath();
+  for (let k = 0; k < 6; k++) { const a = k * TAU / 6; const r = CORE_R * pulse; k ? ctx.lineTo(Math.cos(a) * r, Math.sin(a) * r) : ctx.moveTo(r, 0); }
+  ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = col; ctx.beginPath(); ctx.arc(0, 0, 8 * pulse, 0, TAU); ctx.fill();
+  ctx.restore();
+  // life pips
+  for (let k = 0; k < 3; k++) {
+    const a = -Math.PI / 2 + (k - 1) * 0.5;
+    ctx.strokeStyle = k < lives ? col : 'rgba(255,255,255,.12)'; ctx.lineWidth = 4; ctx.lineCap = 'round';
+    ctx.beginPath(); ctx.arc(0, 0, 40, a - 0.2, a + 0.2); ctx.stroke();
+  }
+}
+
+function render() {
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  const bg = ctx.createRadialGradient(ox, oy, 0, ox, oy, Math.max(W, H) * 0.7);
+  bg.addColorStop(0, '#11203a'); bg.addColorStop(1, '#050810');
+  ctx.fillStyle = bg; ctx.fillRect(0, 0, W, H);
+
+  const shx = shake ? rand(-shake, shake) : 0, shy = shake ? rand(-shake, shake) : 0;
+  ctx.setTransform(dpr * scale, 0, 0, dpr * scale, dpr * (ox + shx), dpr * (oy + shy));
+
+  for (const s of stars) {
+    const a = s.a + T * 0.02 * s.z;
+    ctx.fillStyle = `rgba(255,255,255,${0.1 + 0.4 * s.z})`;
+    ctx.fillRect(Math.cos(a) * s.r, Math.sin(a) * s.r, s.z * 2, s.z * 2);
+  }
+
+  // arena rings
+  ctx.lineWidth = 1;
+  for (const r of [150, 230, 310]) {
+    ctx.strokeStyle = 'rgba(120,200,255,.07)';
+    ctx.beginPath(); ctx.arc(0, 0, r, 0, TAU); ctx.stroke();
+  }
+  ctx.strokeStyle = 'rgba(120,200,255,.06)';
+  ctx.beginPath();
+  for (let k = 0; k < 24; k++) {
+    const a = k * TAU / 24 + T * 0.03;
+    ctx.moveTo(Math.cos(a) * 110, Math.sin(a) * 110); ctx.lineTo(Math.cos(a) * 320, Math.sin(a) * 320);
+  }
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(83,243,195,.12)'; ctx.setLineDash([4, 8]);
+  ctx.beginPath(); ctx.arc(0, 0, RS, 0, TAU); ctx.stroke(); ctx.setLineDash([]);
+
+  if (hurt > 0) {
+    ctx.fillStyle = `rgba(255,59,92,${hurt * 0.25})`;
+    ctx.beginPath(); ctx.arc(0, 0, RS - 6, 0, TAU); ctx.fill();
+  }
+
+  if (state !== 'dead') drawCore();
+  for (const p of shots) drawShot(p);
+  if (state !== 'dead') {
+    drawShieldArc(shield.a);
+    if (twin) drawShieldArc(shield.a + Math.PI);
+  }
+
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / p.max);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.size, 0, TAU); ctx.fill();
+  }
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = 'source-over';
+
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (const f of floaters) text(f.text, f.x, f.y, 16, f.color || '#fff', 800, Math.min(1, f.life * 2));
+
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  if (flash > 0) { ctx.fillStyle = `rgba(255,59,92,${flash * 0.4})`; ctx.fillRect(0, 0, W, H); }
+  hud();
+}
+
+function hud() {
+  const u = Math.min(W, H * 0.62) / 400;
+  const cx = W / 2;
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+
+  if (state === 'play') {
+    text(String(score), cx, 72 * u, 56 * u, '#fff');
+    text(bestLine(), cx, 108 * u, 13 * u, 'rgba(255,255,255,.5)', 600);
+    if (reverses < 2 && score < 4) text('TAP to reverse the shield \u2014 block the red shots', cx, H - 50 * u, 15 * u, 'rgba(255,255,255,.8)', 600);
+  }
+
+  if (banner) {
+    const a = Math.min(1, banner.life * 2, (2.6 - banner.life) * 4);
+    text(banner.t, cx, H * 0.2, 44 * u, '#53f3c3', 900, a);
+    text(banner.sub, cx, H * 0.2 + 36 * u, 15 * u, '#fff', 600, a * 0.85);
+  }
+
+  if (state === 'menu') {
+    ctx.fillStyle = 'rgba(5,8,16,.5)'; ctx.fillRect(0, 0, W, H);
+    const ty = Math.min(H * 0.16, oy - 150 * scale - 90 * u);
+    text('CORE', cx, ty, 64 * u, '#fff', 900);
+    text('GUARD', cx, ty + 60 * u, 64 * u, '#53f3c3', 900);
+    const iy = oy + 120 * scale + 20 * u;
+    text('Tap to reverse the spinning shield.', cx, iy, 15 * u, 'rgba(255,255,255,.78)', 600);
+    text('Block red. Let gold in. Three hits and it\u2019s over.', cx, iy + 24 * u, 15 * u, 'rgba(255,255,255,.78)', 600);
+    text('TAP TO START', cx, Math.max(iy + 70 * u, H * 0.8), 22 * u, '#fff', 800, 0.75 + 0.25 * Math.sin(T * 4));
+    if (best > 0 || (social && social.open())) text(bestLine(), cx, Math.max(iy + 70 * u, H * 0.8) + 36 * u, 15 * u, 'rgba(255,255,255,.55)', 600);
+  }
+
+  if (state === 'dead') {
+    const k = Math.min(1, (T - deadAt) * 3);
+    ctx.fillStyle = `rgba(5,8,16,${0.6 * k})`; ctx.fillRect(0, 0, W, H);
+    text('SCORE', cx, H * 0.3, 16 * u, 'rgba(255,255,255,.6)', 700, k);
+    text(String(score), cx, H * 0.3 + 60 * u, 96 * u, '#fff', 900, k);
+    if (newBest) text('NEW BEST!', cx, H * 0.3 + 128 * u, 22 * u, '#ffd23f', 900, k * (0.6 + 0.4 * Math.sin(T * 6)));
+    else text(`BEST ${best}`, cx, H * 0.3 + 128 * u, 18 * u, 'rgba(255,255,255,.6)', 700, k);
+    if (T - deadAt > 0.6) text('TAP TO RETRY', cx, H * 0.8, 22 * u, '#fff', 800, 0.75 + 0.25 * Math.sin(T * 4));
+  }
+
+  if (paused) {
+    ctx.fillStyle = 'rgba(5,8,16,.7)'; ctx.fillRect(0, 0, W, H);
+    text('PAUSED', cx, H * 0.45, 48 * u, '#fff', 900);
+    text('tap to resume', cx, H * 0.45 + 44 * u, 16 * u, 'rgba(255,255,255,.7)', 600);
+  }
+}
+
+/* ---------- loop ---------- */
+resetWorld();
+let last = performance.now();
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 1 / 30);
+  last = now;
+  if (!paused) update(dt);
+  if (social) social.tick(state, score, best);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
