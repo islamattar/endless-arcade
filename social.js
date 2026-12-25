@@ -398,6 +398,13 @@ window.Social = {
     const name = g.name ? iso(g.name.toUpperCase()) : 'FRIEND';
     return g.won ? `\u2713 BEAT ${name}` : `BEAT ${g.score}  \u00b7  ${name}`;
   },
+  // Signing in (account.js) offers a name for challenges. A name the player typed wins. Returns the name used, or ''.
+  fillName(name) {
+    if (cleanName(store.get('arcade.name', ''))) return '';
+    name = cleanName(name); store.set('arcade.name', name);
+    return name;
+  },
+  clearName(name) { if (store.get('arcade.name', '') === name) store.set('arcade.name', ''); },
   // Android Back: true when it closed an open panel
   back() { if (!closePanel) return false; closePanel(); return true; }
 };
